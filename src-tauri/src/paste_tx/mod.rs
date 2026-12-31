@@ -71,6 +71,8 @@ pub(crate) struct TxState {
     /// evidence the target read the transcript — earlier reads are eager third
     /// parties reacting to the clipboard change itself.
     pub injected_at: Option<Instant>,
+    /// Shortest time after `injected_at` before a read may end the transaction.
+    pub min_hold: Duration,
     /// The chord could not be sent; short-circuit the wait.
     pub injection_failed: bool,
     /// Times at which a consumer requested the clipboard data.
@@ -93,6 +95,7 @@ impl TxState {
         Self {
             published_at: Instant::now(),
             injected_at: None,
+            min_hold: Duration::ZERO,
             injection_failed: false,
             receipts: Vec::new(),
             ownership_lost: false,
@@ -126,6 +129,13 @@ impl TxState {
     pub fn any_receipt_after_injection(&self) -> bool {
         self.last_receipt_after_injection().is_some()
     }
+
+    /// Reads have happened and stopped. Auto-submit may fire from here, even
+    /// while `min_hold` still delays the restore.
+    pub fn reads_quiet(&self, now: Instant) -> bool {
+        self.last_receipt_after_injection()
+            .is_some_and(|last| now.duration_since(last) >= QUIET_PERIOD)
+    }
 }
 
 pub(crate) enum WaitDecision {
@@ -140,10 +150,11 @@ pub(crate) fn evaluate(state: &TxState, now: Instant) -> WaitDecision {
     if state.ownership_lost || state.cancelled {
         return WaitDecision::Finish;
     }
-    if let Some(last) = state.last_receipt_after_injection() {
-        if now.duration_since(last) >= QUIET_PERIOD {
-            return WaitDecision::Finish;
-        }
+    let held = state
+        .injected_at
+        .is_some_and(|at| now.duration_since(at) >= state.min_hold);
+    if held && state.reads_quiet(now) {
+        return WaitDecision::Finish;
     }
     let deadline = if state.injection_failed {
         FAILED_INJECTION_TIMEOUT
@@ -246,6 +257,45 @@ mod tests {
         assert!(matches!(
             evaluate(&s, Instant::now()),
             WaitDecision::KeepWaiting
+        ));
+    }
+
+    fn held_state_read_after(read_after: Duration) -> (TxState, Instant) {
+        let injected = Instant::now();
+        let mut s = TxState::new();
+        s.published_at = injected;
+        s.injected_at = Some(injected);
+        s.min_hold = Duration::from_millis(1500);
+        s.receipts.push(injected + read_after);
+        (s, injected)
+    }
+
+    #[test]
+    fn early_read_does_not_restore_before_a_slow_target_can_paste() {
+        // A clipboard listener (msrdc under WSLg) reads within milliseconds, and
+        // Windows reports no further reads once the data is rendered.
+        let (s, injected) = held_state_read_after(Duration::from_millis(2));
+        let before = injected + s.min_hold - Duration::from_millis(1);
+        // Auto-submit is not held back with the restore.
+        assert!(s.reads_quiet(before));
+        assert!(matches!(evaluate(&s, before), WaitDecision::KeepWaiting));
+        assert!(matches!(
+            evaluate(&s, injected + s.min_hold),
+            WaitDecision::Finish
+        ));
+    }
+
+    #[test]
+    fn late_read_still_gets_a_quiet_period_after_the_minimum_hold() {
+        let read_after = Duration::from_millis(1450);
+        let (s, injected) = held_state_read_after(read_after);
+        assert!(matches!(
+            evaluate(&s, injected + s.min_hold),
+            WaitDecision::KeepWaiting
+        ));
+        assert!(matches!(
+            evaluate(&s, injected + read_after + QUIET_PERIOD),
+            WaitDecision::Finish
         ));
     }
 

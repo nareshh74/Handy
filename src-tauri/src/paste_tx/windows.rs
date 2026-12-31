@@ -16,7 +16,7 @@
 
 use std::sync::{mpsc::Sender, Arc, Mutex, Once};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use log::{error, info, warn};
 use tauri::Manager;
@@ -52,6 +52,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const CLASS_NAME: PCWSTR = w!("HandyPasteTxWindow");
 const TIMER_ID: usize = 1;
 const TIMER_INTERVAL_MS: u32 = 25;
+/// Shortest time the transcript stays up after the paste chord before the old
+/// clipboard returns. A read receipt cannot say who read: a clipboard listener
+/// (e.g. msrdc under WSLg) may get there first, and no later reads are
+/// reported, so a slow target must still find the transcript.
+const MIN_HOLD_BEFORE_RESTORE: Duration = Duration::from_millis(1500);
 /// Skip clipboard formats larger than this when snapshotting.
 const MAX_FORMAT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -412,12 +417,14 @@ unsafe fn publish_formats() -> Result<(), String> {
 
 fn on_timer(_hwnd: HWND, shared: &WinTxShared) {
     let now = Instant::now();
-    let finish = {
+    let (finish, submit) = {
         let mut st = match shared.state.lock() {
             Ok(st) => st,
             Err(_) => return,
         };
-        if st.cancelled {
+        let submit =
+            shared.auto_submit && !st.cancelled && !st.auto_submit_sent && st.reads_quiet(now);
+        let finish = if st.cancelled {
             true
         } else {
             match evaluate(&st, now) {
@@ -427,8 +434,13 @@ fn on_timer(_hwnd: HWND, shared: &WinTxShared) {
                     true
                 }
             }
-        }
+        };
+        (finish, submit)
     };
+    // Enter keeps its timing; only the restore waits for the minimum hold.
+    if submit {
+        send_auto_submit(shared);
+    }
     if !finish {
         return;
     }
@@ -580,8 +592,15 @@ pub(super) fn run(
     auto_submit_key: AutoSubmitKey,
     clipboard_handling: ClipboardHandling,
 ) -> Result<(), String> {
+    let preserve_transcript = clipboard_handling == ClipboardHandling::CopyToClipboard;
+    let mut state = TxState::new();
+    // With the transcript staying on the clipboard there is nothing stale to
+    // bring back, so only a restore needs the hold.
+    if !preserve_transcript {
+        state.min_hold = MIN_HOLD_BEFORE_RESTORE;
+    }
     let shared = Arc::new(WinTxShared {
-        state: Mutex::new(TxState::new()),
+        state: Mutex::new(state),
         text: text.to_string(),
         snapshot: Mutex::new(Vec::new()),
         saved_bitmap: Mutex::new(None),
@@ -589,7 +608,7 @@ pub(super) fn run(
         app_handle: app_handle.clone(),
         auto_submit,
         auto_submit_key,
-        preserve_transcript: clipboard_handling == ClipboardHandling::CopyToClipboard,
+        preserve_transcript,
     });
 
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
